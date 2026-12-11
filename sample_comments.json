@@ -1,1 +1,20 @@
-
+[
+  {
+    "comment_id": "101",
+    "username": "student_a",
+    "text": "一起去嘉中聖晚 @user1 @user2 @user3",
+    "timestamp": "2026-12-10T12:00:00Z"
+  },
+  {
+    "comment_id": "102",
+    "username": "student_b",
+    "text": "一起去嘉中聖晚 @user1 @user2",
+    "timestamp": "2026-12-10T12:10:00Z"
+  },
+  {
+    "comment_id": "103",
+    "username": "student_c",
+    "text": "一起去嘉中聖晚 @user1 @user2 @user3 @user4",
+    "timestamp": "2026-12-10T12:15:00Z"
+  }
+]
