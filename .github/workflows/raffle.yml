@@ -1,7 +1,62 @@
 name: IG Giveaway Raffle
 
 on:
+  workflow_dispatch:name: IG Giveaway Raffle
+
+on:
   workflow_dispatch:
+    inputs:
+      post_url:
+        description: "貼上 IG 貼文或 Reels 網址"
+        required: true
+      required_phrase:
+        description: "指定留言文字"
+        required: true
+        default: "一起去嘉中聖晚"
+      mention_count:
+        description: "@ 標記數量"
+        required: true
+        default: "3"
+      exact_mentions:
+        description: "是否剛好符合 @ 數量 (true/false)"
+        required: true
+        default: "true"
+      winner_count:
+        description: "中獎人數"
+        required: true
+        default: "1"
+
+jobs:
+  draw:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Run raffle from IG URL
+        env:
+          IG_SESSION_ID: ${{ secrets.IG_SESSION_ID }}
+        run: |
+          python raffle.py \
+            --post-url "${{ inputs.post_url }}" \
+            --phrase "${{ inputs.required_phrase }}" \
+            --mentions "${{ inputs.mention_count }}" \
+            --exact-mentions "${{ inputs.exact_mentions }}" \
+            --winners "${{ inputs.winner_count }}"
+
+      - name: Upload raffle result artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: raffle-result
+          path: raffle_output/
     inputs:
       post_url:
         description: "IG 貼文或 Reels 連結"
