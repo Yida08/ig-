@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import argparse
-import csv
 import hashlib
 import json
 import os
@@ -12,6 +11,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Iterable
 from urllib.parse import urlparse
+
+import instaloader
 
 MENTION_PATTERN = re.compile(r"(?<![A-Za-z0-9._])@([A-Za-z0-9._]{1,30})")
 
@@ -36,7 +37,8 @@ class EvaluationResult:
     reason: str
 
 
-def validate_ig_post_url(post_url: str) -> str:
+def extract_shortcode_from_url(post_url: str) -> tuple[str, str]:
+    """驗證 IG 貼文或 Reels 網址並擷取 shortcode。"""
     cleaned = post_url.strip()
     parsed = urlparse(cleaned)
 
@@ -48,13 +50,107 @@ def validate_ig_post_url(post_url: str) -> str:
         raise ValueError(f"不是有效的 Instagram 網域：{post_url}")
 
     path_parts = [p for p in parsed.path.split("/") if p]
-    valid_segments = {"p", "reel", "reels"}
-    if not any(seg in valid_segments for seg in path_parts):
-        raise ValueError(
-            f"網址路徑不像貼文或 Reels 連結（需包含 /p/ 或 /reel/）：{post_url}"
+    for idx, seg in enumerate(path_parts):
+        if seg in {"p", "reel", "reels"} and idx + 1 < len(path_parts):
+            shortcode = path_parts[idx + 1]
+            return cleaned, shortcode
+
+    raise ValueError(f"網址中找不到貼文代碼（需包含 /p/ 或 /reel/）：{post_url}")
+
+
+def fetch_comments_from_instagram(
+    post_url: str,
+    session_id: str = "",
+    include_replies: bool = False,
+    allow_partial: bool = False,
+) -> tuple[str, list[CommentRecord], dict]:
+    """直接透過貼文網址抓取所有留言，並檢查是否完整無漏抓。"""
+    validated_url, shortcode = extract_shortcode_from_url(post_url)
+
+    loader = instaloader.Instaloader(
+        download_pictures=False,
+        download_videos=False,
+        download_video_thumbnails=False,
+        save_metadata=False,
+        quiet=True,
+    )
+
+    if session_id.strip():
+        loader.context._session.cookies.set(
+            "sessionid", session_id.strip(), domain=".instagram.com"
         )
 
-    return cleaned
+    try:
+        post = instaloader.Post.from_shortcode(loader.context, shortcode)
+    except Exception as exc:
+        raise RuntimeError(
+            f"無法讀取該則 IG 貼文（可能為私人帳號、貼文不存在，或被 IG 暫時阻擋連線）：{exc}"
+        ) from exc
+
+    expected_total = getattr(post, "comments", None)
+    records: list[CommentRecord] = []
+    seen_comment_ids: set[str] = set()
+
+    try:
+        for comment in post.get_comments():
+            cid = str(comment.id)
+            if cid not in seen_comment_ids:
+                seen_comment_ids.add(cid)
+                records.append(
+                    CommentRecord(
+                        comment_id=cid,
+                        username=comment.owner.username,
+                        text=comment.text or "",
+                        timestamp=comment.created_at_utc.isoformat()
+                        if getattr(comment, "created_at_utc", None)
+                        else "",
+                    )
+                )
+
+            if include_replies:
+                for answer in comment.answers:
+                    aid = str(answer.id)
+                    if aid not in seen_comment_ids:
+                        seen_comment_ids.add(aid)
+                        records.append(
+                            CommentRecord(
+                                comment_id=aid,
+                                username=answer.owner.username,
+                                text=answer.text or "",
+                                timestamp=answer.created_at_utc.isoformat()
+                                if getattr(answer, "created_at_utc", None)
+                                else "",
+                            )
+                        )
+    except Exception as exc:
+        raise RuntimeError(
+            f"抓取留言過程中遭到 Instagram 中斷（已抓 {len(records)} 則）：{exc}。"
+            "建議在 GitHub Secrets 設定 IG_SESSION_ID 後再執行。"
+        ) from exc
+
+    fetch_meta = {
+        "shortcode": shortcode,
+        "post_owner": post.owner_username,
+        "expected_total_comments_reported_by_ig": expected_total,
+        "fetched_comments_count": len(records),
+        "used_session_login": bool(session_id.strip()),
+        "include_replies": include_replies,
+    }
+
+    # 防漏抓保護：若 IG 顯示的留言總數明顯高於實際抓到的數量，拒絕在不完整名單下抽獎
+    if (
+        isinstance(expected_total, int)
+        and expected_total > 0
+        and len(records) < expected_total
+        and not allow_partial
+    ):
+        raise RuntimeError(
+            f"【安全攔截：防止漏抓出錯】IG 顯示此貼文共有 {expected_total} 則留言，"
+            f"但程式實際只抓到 {len(records)} 則（未登入狀態常會被 IG 折疊留言）。"
+            "請在 GitHub Secrets 設定 IG_SESSION_ID 後重新執行，以確保抓到全部留言。"
+        )
+
+    return validated_url, records, fetch_meta
 
 
 def extract_mentions(text: str) -> list[str]:
@@ -156,63 +252,25 @@ def draw_winners(
     return candidates[:winner_count]
 
 
-def load_comments_from_json(file_path: Path) -> list[CommentRecord]:
-    data = json.loads(file_path.read_text(encoding="utf-8"))
-    if not isinstance(data, list):
-        raise ValueError("JSON 頂層結構必須為陣列（list）")
-
-    records: list[CommentRecord] = []
-    for idx, item in enumerate(data, start=1):
-        records.append(
-            CommentRecord(
-                comment_id=str(item.get("comment_id") or item.get("id") or f"c_{idx}"),
-                username=str(item.get("username") or item.get("from") or ""),
-                text=str(item.get("text") or item.get("message") or ""),
-                timestamp=str(item.get("timestamp") or item.get("created_time") or ""),
-            )
-        )
-    return records
-
-
-def load_comments_from_csv(file_path: Path) -> list[CommentRecord]:
-    records: list[CommentRecord] = []
-    with file_path.open("r", encoding="utf-8-sig", newline="") as f:
-        reader = csv.DictReader(f)
-        for idx, row in enumerate(reader, start=1):
-            records.append(
-                CommentRecord(
-                    comment_id=str(row.get("comment_id") or row.get("id") or f"c_{idx}"),
-                    username=str(row.get("username") or ""),
-                    text=str(row.get("text") or ""),
-                    timestamp=str(row.get("timestamp") or ""),
-                )
-            )
-    return records
-
-
-def run_raffle(
+def run_raffle_from_url(
     post_url: str,
-    comments_file: Path,
+    session_id: str = "",
     output_dir: Path = Path("raffle_output"),
     required_phrase: str = "一起去嘉中聖晚",
     required_mention_count: int = 3,
     exact_mention_count: bool = True,
     ignore_whitespace: bool = False,
     allow_duplicate_users: bool = False,
+    include_replies: bool = False,
+    allow_partial: bool = False,
     winner_count: int = 1,
 ) -> dict:
-    validated_url = validate_ig_post_url(post_url)
-
-    if not comments_file.exists():
-        raise FileNotFoundError(f"找不到留言檔案：{comments_file}")
-
-    suffix = comments_file.suffix.lower()
-    if suffix == ".json":
-        comments = load_comments_from_json(comments_file)
-    elif suffix == ".csv":
-        comments = load_comments_from_csv(comments_file)
-    else:
-        raise ValueError(f"不支援的檔案格式：{suffix}（請使用 .json 或 .csv）")
+    validated_url, comments, fetch_meta = fetch_comments_from_instagram(
+        post_url=post_url,
+        session_id=session_id,
+        include_replies=include_replies,
+        allow_partial=allow_partial,
+    )
 
     evaluations = [
         evaluate_comment(
@@ -233,6 +291,7 @@ def run_raffle(
 
     audit_payload = {
         "post_url": validated_url,
+        "fetch_meta": fetch_meta,
         "required_phrase": required_phrase,
         "required_mention_count": required_mention_count,
         "exact_mention_count": exact_mention_count,
@@ -251,16 +310,18 @@ def run_raffle(
     final_report = {
         "drawn_at_utc": datetime.now(timezone.utc).isoformat(),
         "post_url": validated_url,
+        "fetch_meta": fetch_meta,
         "rules": {
             "required_phrase": required_phrase,
             "required_mention_count": required_mention_count,
             "exact_mention_count": exact_mention_count,
             "ignore_whitespace": ignore_whitespace,
             "allow_duplicate_users": allow_duplicate_users,
+            "include_replies": include_replies,
             "winner_count": winner_count,
         },
         "summary": {
-            "total_comments": len(comments),
+            "total_comments_fetched": len(comments),
             "eligible_comments": sum(1 for e in evaluations if e.is_eligible),
             "unique_eligible_pool": len(pool),
             "winners_count": len(winners),
@@ -280,6 +341,7 @@ def run_raffle(
         "audit_sha256": audit_sha256,
         "winners": winners,
         "summary": final_report["summary"],
+        "fetch_meta": fetch_meta,
     }
 
 
@@ -288,16 +350,11 @@ def parse_bool(val: str) -> bool:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="IG Giveaway Raffle Runner")
+    parser = argparse.ArgumentParser(description="IG Giveaway Raffle Runner (Direct URL)")
     parser.add_argument(
         "--post-url",
-        default=os.environ.get("POST_URL", "https://www.instagram.com/p/EXAMPLE_POST_ID/"),
+        required=True,
         help="Instagram 貼文或 Reels 連結",
-    )
-    parser.add_argument(
-        "--comments-file",
-        default=os.environ.get("COMMENTS_FILE", "sample_comments.json"),
-        help="留言 JSON 或 CSV 檔案路徑",
     )
     parser.add_argument(
         "--phrase",
@@ -321,6 +378,16 @@ def main() -> None:
         help="是否允許同一帳號重複計入（true/false）",
     )
     parser.add_argument(
+        "--include-replies",
+        default=os.environ.get("INCLUDE_REPLIES", "false"),
+        help="是否包含子留言回覆（true/false）",
+    )
+    parser.add_argument(
+        "--allow-partial",
+        default=os.environ.get("ALLOW_PARTIAL", "false"),
+        help="若抓取筆數少於 IG 顯示總數是否仍強制抽獎（預設 false 保護不漏抓）",
+    )
+    parser.add_argument(
         "--winners",
         type=int,
         default=int(os.environ.get("WINNER_COUNT", "1")),
@@ -328,18 +395,24 @@ def main() -> None:
     )
     args = parser.parse_args()
 
-    result = run_raffle(
+    session_id = os.environ.get("IG_SESSION_ID", "")
+
+    result = run_raffle_from_url(
         post_url=args.post_url,
-        comments_file=Path(args.comments_file),
+        session_id=session_id,
         required_phrase=args.phrase,
         required_mention_count=args.mentions,
         exact_mention_count=parse_bool(args.exact_mentions),
         allow_duplicate_users=parse_bool(args.allow_duplicates),
+        include_replies=parse_bool(args.include_replies),
+        allow_partial=parse_bool(args.allow_partial),
         winner_count=args.winners,
     )
 
     print("=== 抽獎完成 ===")
-    print(f"總留言數：{result['summary']['total_comments']}")
+    print(f"貼文作者：@{result['fetch_meta']['post_owner']}")
+    print(f"IG 顯示留言數：{result['fetch_meta']['expected_total_comments_reported_by_ig']}")
+    print(f"實際抓取留言數：{result['summary']['total_comments_fetched']}")
     print(f"符合資格人數（去重後抽獎池）：{result['summary']['unique_eligible_pool']}")
     print("中獎者：")
     for idx, w in enumerate(result["winners"], start=1):
